@@ -1,3 +1,7 @@
+function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+}
+
 const ReTrakConfigurationPage = {
     pluginUniqueId: '4e2945d8-c6df-4613-bc75-c54d193d58ef',
     loadConfiguration: function (userId, page) {
@@ -42,7 +46,7 @@ const ReTrakConfigurationPage = {
         let html = '';
         for (let i = 0, length = users.length; i < length; i++) {
             const user = users[i];
-            html += '<option value="' + user.Id + '">' + user.Name + '</option>';
+            html += '<option value="' + escapeHtml(user.Id) + '">' + escapeHtml(user.Name) + '</option>';
         }
         document.querySelector('#selectUser').innerHTML = html;
     },
@@ -63,11 +67,12 @@ const ReTrakConfigurationPage = {
         for (let i = 0, length = virtualFolder.Locations.length; i < length; i++) {
             const id = 'chkFolder' + index + '_' + i;
             const location = virtualFolder.Locations[i];
+            const safeLocation = escapeHtml(location);
             const isChecked = currentUserConfig.LocationsExcluded.filter(function (current) {
                 return current.toLowerCase() == location.toLowerCase();
             }).length;
             const checkedAttribute = isChecked ? 'checked="checked"' : '';
-            html += '<label><input is="emby-checkbox" class="chkReTrakLocation" type="checkbox" data-mini="true" id="' + id + '" name="' + id + '" data-location="' + location + '" ' + checkedAttribute + ' /><span>' + location + '</span></label>';
+            html += '<label><input is="emby-checkbox" class="chkReTrakLocation" type="checkbox" data-mini="true" id="' + id + '" name="' + id + '" data-location="' + safeLocation + '" ' + checkedAttribute + ' /><span>' + safeLocation + '</span></label>';
         }
         return html;
     }
