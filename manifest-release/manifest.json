@@ -9,6 +9,14 @@
   "imageUrl": "https://raw.githubusercontent.com/redeuxx/jellyfin-plugin-retrak/master/logo.jpg",
   "versions": [
     {
+      "version": "1.0.6.0",
+      "changelog": "Fix errors on completed scrobbles, wrong unwatched imports, stalled collection exports, and duplicate plays. Episodes now follow the unwatched import option even when watched import is off. Remove rating and recommendation endpoints ReTrak never supported",
+      "targetAbi": "10.11.9.0",
+      "sourceUrl": "https://github.com/redeuxx/jellyfin-plugin-retrak/releases/download/v1.0.6/retrak_1.0.6.0.zip",
+      "checksum": "c8ad1108464c6d2e7b6cd22117181aaa",
+      "timestamp": "2026-12-23T04:16:09Z"
+    },
+    {
       "version": "1.0.5.0",
       "changelog": "Fix watched import, episode scrobble payloads, and pause/stop scrobbling",
       "targetAbi": "10.11.9.0",
