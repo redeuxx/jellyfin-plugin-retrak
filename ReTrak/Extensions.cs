@@ -269,6 +269,15 @@ public static class Extensions
         => dateTime.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
 
     /// <summary>
+    /// Parses a ReTrak timestamp as UTC, the kind Jellyfin stores play dates in.
+    /// </summary>
+    /// <param name="input">The timestamp.</param>
+    /// <param name="result">The parsed UTC <see cref="DateTime"/>.</param>
+    /// <returns><see cref="bool"/> indicating if the timestamp could be parsed.</returns>
+    public static bool TryParseUtc(string input, out DateTime result)
+        => DateTime.TryParse(input, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out result);
+
+    /// <summary>
     /// Gets the season number of an <see cref="Episode"/>.
     /// </summary>
     /// <param name="episode">The <see cref="Episode"/>.</param>

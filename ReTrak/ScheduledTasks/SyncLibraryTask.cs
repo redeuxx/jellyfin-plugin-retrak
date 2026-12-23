@@ -95,7 +95,14 @@ public class SyncLibraryTask : IScheduledTask
                 continue;
             }
 
-            await SyncUserLibrary(user, retrakUser, progress, currentProgress, percentPerUser, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await SyncUserLibrary(user, retrakUser, progress, currentProgress, percentPerUser, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogError(ex, "Error exporting library for user {UserName}", user.Username);
+            }
 
             currentProgress += percentPerUser;
             progress.Report(currentProgress);
@@ -126,7 +133,7 @@ public class SyncLibraryTask : IScheduledTask
         var retrakCollectedMovies = new List<Api.DataContracts.Users.Collection.ReTrakMovieCollected>();
         try
         {
-            retrakCollectedMovies.AddRange(await _retrakApi.SendGetAllCollectedMoviesRequest(retrakUser).ConfigureAwait(false));
+            retrakCollectedMovies.AddRange(await _retrakApi.SendGetAllCollectedMoviesRequest(retrakUser, cancellationToken).ConfigureAwait(false));
         }
         catch (Exception ex)
         {
@@ -181,7 +188,7 @@ public class SyncLibraryTask : IScheduledTask
         var retrakCollectedShows = new List<Api.DataContracts.Users.Collection.ReTrakShowCollected>();
         try
         {
-            retrakCollectedShows.AddRange(await _retrakApi.SendGetCollectedShowsRequest(retrakUser).ConfigureAwait(false));
+            retrakCollectedShows.AddRange(await _retrakApi.SendGetCollectedShowsRequest(retrakUser, cancellationToken).ConfigureAwait(false));
         }
         catch (Exception ex)
         {
@@ -193,7 +200,7 @@ public class SyncLibraryTask : IScheduledTask
         {
             IncludeItemTypes = new[] { BaseItemKind.Episode },
             IsVirtualItem = false,
-            OrderBy = new[] { (ItemSortBy.SeriesSortName, SortOrder.Ascending) }
+            OrderBy = new[] { (ItemSortBy.SeriesSortName, SortOrder.Ascending), (ItemSortBy.SortName, SortOrder.Ascending) }
         };
 
         var collectedEpisodes = new List<Episode>();
@@ -276,7 +283,7 @@ public class SyncLibraryTask : IScheduledTask
                 LogReTrakResponseDataContract(dataContracts, ReTrakItemType.movie);
             }
         }
-        catch (Exception e)
+        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
         {
             _logger.LogError(e, "Exception handled sending movies to ReTrak");
         }
@@ -321,7 +328,7 @@ public class SyncLibraryTask : IScheduledTask
                 LogReTrakResponseDataContract(dataContracts, ReTrakItemType.episode);
             }
         }
-        catch (Exception e)
+        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
         {
             _logger.LogError(e, "Exception handled sending episodes to ReTrak");
         }

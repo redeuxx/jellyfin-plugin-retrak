@@ -37,8 +37,12 @@ namespace ReTrak.Api;
 /// </summary>
 public class ReTrakApi
 {
+    private const int MaxAttempts = 3;
+    private const int MaxConsecutiveMisses = 5;
+
     private static readonly SemaphoreSlim _retrakResourcePool = new SemaphoreSlim(1, 1);
     private static readonly TimeSpan _tooManyRequestDelay = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan _maxRetryDelay = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan _gatewayDelay = TimeSpan.FromSeconds(30);
 
     private readonly ILogger<ReTrakApi> _logger;
@@ -80,7 +84,7 @@ public class ReTrakApi
         }
 
         if (retrakUser.LocationsExcluded != null
-            && retrakUser.LocationsExcluded.Any(directory => item.Path.Contains(directory, StringComparison.OrdinalIgnoreCase)))
+            && retrakUser.LocationsExcluded.Any(directory => IsInDirectory(item.Path, directory)))
         {
             return false;
         }
@@ -104,6 +108,24 @@ public class ReTrakApi
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Checks whether a path is a directory or lies inside it. Sibling directories sharing a prefix do not match.
+    /// </summary>
+    /// <param name="path">The path to check.</param>
+    /// <param name="directory">The directory.</param>
+    /// <returns><see cref="bool"/> indicating if the path is inside the directory.</returns>
+    internal static bool IsInDirectory(string path, string directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            return false;
+        }
+
+        var root = directory.TrimEnd('/', '\\');
+        return path.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+            && (path.Length == root.Length || path[root.Length] is '/' or '\\');
     }
 
     /// <summary>
@@ -241,7 +263,7 @@ public class ReTrakApi
             {
                 responses.Add(response);
             }
-            else if (useProviderIds && HasAnyProviderTvIds(episode))
+            else if (retrakScrobbleEpisode.Episode.Ids is not null)
             {
                 // Try scrobbling without ids
                 _logger.LogDebug("Resend episode status update, without episode ids");
@@ -297,19 +319,60 @@ public class ReTrakApi
 
         var url = (eventType == EventType.Add || eventType == EventType.Update) ? ReTrakUris.SyncCollectionAdd : ReTrakUris.SyncCollectionRemove;
         var responses = new List<ReTrakSyncResponse>();
-        var chunks = moviesPayload.Chunk(100);
-        foreach (var chunk in chunks)
+        foreach (var chunk in moviesPayload.Chunk(100))
         {
-            var data = new ReTrakSyncCollected
-            {
-                Movies = chunk.ToList()
-            };
-
-            var response = await PostToReTrak<ReTrakSyncResponse>(url, data, retrakUser, cancellationToken).ConfigureAwait(false);
-            responses.Add(response);
+            await SendMovieChunkAsync(url, chunk, retrakUser, responses, 0, cancellationToken).ConfigureAwait(false);
         }
 
         return responses;
+    }
+
+    /// <summary>
+    /// ReTrak rejects a whole batch with a 404 when a single movie can't be resolved,
+    /// so a rejected batch is halved until only the unknown movies are left out.
+    /// ReTrak also responds with a 404 when its metadata source is down, so splitting stops after a run of misses.
+    /// </summary>
+    /// <returns>The number of consecutive movies that were not found.</returns>
+    private async Task<int> SendMovieChunkAsync(
+        string url,
+        ReTrakMovieCollected[] movies,
+        ReTrakUser retrakUser,
+        List<ReTrakSyncResponse> responses,
+        int misses,
+        CancellationToken cancellationToken)
+    {
+        var data = new ReTrakSyncCollected { Movies = movies };
+        var response = await PostToReTrak<ReTrakSyncResponse>(url, data, retrakUser, cancellationToken).ConfigureAwait(false);
+        if (response is not null)
+        {
+            responses.Add(response);
+            return 0;
+        }
+
+        if (movies.Length == 1)
+        {
+            _logger.LogWarning("ReTrak could not resolve movie: {Title} ({Year})", movies[0].Title, movies[0].Year);
+
+            // Movies without a TMDB id are only looked up in ReTrak's own catalog, so they say nothing about an outage
+            if (movies[0].Ids.Tmdb is null)
+            {
+                return misses;
+            }
+
+            misses++;
+            if (misses == MaxConsecutiveMisses)
+            {
+                _logger.LogWarning("ReTrak could not resolve {Count} movies in a row, skipping the rest of this batch", misses);
+            }
+
+            return misses;
+        }
+
+        var half = movies.Length / 2;
+        misses = await SendMovieChunkAsync(url, movies[..half], retrakUser, responses, misses, cancellationToken).ConfigureAwait(false);
+        return misses >= MaxConsecutiveMisses
+            ? misses
+            : await SendMovieChunkAsync(url, movies[half..], retrakUser, responses, misses, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -334,7 +397,11 @@ public class ReTrakApi
         var chunks = episodes.Chunk(100);
         foreach (var chunk in chunks)
         {
-            responses.Add(await SendLibraryUpdateInternalAsync(chunk, retrakUser, eventType, cancellationToken).ConfigureAwait(false));
+            var response = await SendLibraryUpdateInternalAsync(chunk, retrakUser, eventType, cancellationToken).ConfigureAwait(false);
+            if (response is not null)
+            {
+                responses.Add(response);
+            }
         }
 
         return responses;
@@ -445,11 +512,15 @@ public class ReTrakApi
 
         var url = (eventType == EventType.Add || eventType == EventType.Update) ? ReTrakUris.SyncCollectionAdd : ReTrakUris.SyncCollectionRemove;
         var response = await PostToReTrak<ReTrakSyncResponse>(url, data, retrakUser, cancellationToken).ConfigureAwait(false);
-        if (useProviderIds && response.NotFound.Episodes.Count > 0)
+        if (useProviderIds && response?.NotFound?.Episodes?.Count > 0)
         {
             // Send subset of episodes back to ReTrak to try without ids
-            _logger.LogDebug("Resend episodes Library update, without episode ids");
-            await SendLibraryUpdateInternalAsync(FindNotFoundEpisodes(episodes, response), retrakUser, eventType, cancellationToken, false).ConfigureAwait(false);
+            var notFoundEpisodes = FindNotFoundEpisodes(episodes, response);
+            if (notFoundEpisodes.Count > 0)
+            {
+                _logger.LogDebug("Resend episodes Library update, without episode ids");
+                await SendLibraryUpdateInternalAsync(notFoundEpisodes, retrakUser, eventType, cancellationToken, false).ConfigureAwait(false);
+            }
         }
 
         return response;
@@ -487,7 +558,7 @@ public class ReTrakApi
             Shows = showPayload
         };
 
-        var url = eventType == EventType.Add ? ReTrakUris.SyncCollectionAdd : ReTrakUris.SyncCollectionRemove;
+        var url = (eventType == EventType.Add || eventType == EventType.Update) ? ReTrakUris.SyncCollectionAdd : ReTrakUris.SyncCollectionRemove;
         return await PostToReTrak<ReTrakSyncResponse>(url, data, retrakUser, cancellationToken).ConfigureAwait(false);
     }
 
@@ -495,10 +566,11 @@ public class ReTrakApi
     /// Get all watched movies.
     /// </summary>
     /// <param name="retrakUser">The <see cref="ReTrakUser"/>.</param>
+    /// <param name="cancellationToken">The <see cref="CancellationToken"/>.</param>
     /// <returns>Task{List{DataContracts.Users.Watched.ReTrakMovieWatched}}.</returns>
-    public async Task<List<DataContracts.Users.Watched.ReTrakMovieWatched>> SendGetAllWatchedMoviesRequest(ReTrakUser retrakUser)
+    public async Task<List<DataContracts.Users.Watched.ReTrakMovieWatched>> SendGetAllWatchedMoviesRequest(ReTrakUser retrakUser, CancellationToken cancellationToken)
     {
-        return await GetFromReTrak<List<DataContracts.Users.Watched.ReTrakMovieWatched>>(ReTrakUris.WatchedMovies, retrakUser).ConfigureAwait(false)
+        return await GetFromReTrak<List<DataContracts.Users.Watched.ReTrakMovieWatched>>(ReTrakUris.WatchedMovies, retrakUser, cancellationToken).ConfigureAwait(false)
             ?? new List<DataContracts.Users.Watched.ReTrakMovieWatched>();
     }
 
@@ -506,10 +578,11 @@ public class ReTrakApi
     /// Get watched shows.
     /// </summary>
     /// <param name="retrakUser">The <see cref="ReTrakUser"/>.</param>
+    /// <param name="cancellationToken">The <see cref="CancellationToken"/>.</param>
     /// <returns>Task{List{DataContracts.Users.Watched.ReTrakShowWatched}}.</returns>
-    public async Task<List<DataContracts.Users.Watched.ReTrakShowWatched>> SendGetWatchedShowsRequest(ReTrakUser retrakUser)
+    public async Task<List<DataContracts.Users.Watched.ReTrakShowWatched>> SendGetWatchedShowsRequest(ReTrakUser retrakUser, CancellationToken cancellationToken)
     {
-        return await GetFromReTrak<List<DataContracts.Users.Watched.ReTrakShowWatched>>(ReTrakUris.WatchedShows, retrakUser).ConfigureAwait(false)
+        return await GetFromReTrak<List<DataContracts.Users.Watched.ReTrakShowWatched>>(ReTrakUris.WatchedShows, retrakUser, cancellationToken).ConfigureAwait(false)
             ?? new List<DataContracts.Users.Watched.ReTrakShowWatched>();
     }
 
@@ -517,10 +590,11 @@ public class ReTrakApi
     /// Get watched movies history.
     /// </summary>
     /// <param name="retrakUser">The <see cref="ReTrakUser"/>.</param>
+    /// <param name="cancellationToken">The <see cref="CancellationToken"/>.</param>
     /// <returns>Task{List{DataContracts.Sync.History.ReTrakMovieWatchedHistory}}.</returns>
-    public async Task<List<DataContracts.Sync.History.ReTrakMovieWatchedHistory>> SendGetWatchedMoviesHistoryRequest(ReTrakUser retrakUser)
+    public async Task<List<DataContracts.Sync.History.ReTrakMovieWatchedHistory>> SendGetWatchedMoviesHistoryRequest(ReTrakUser retrakUser, CancellationToken cancellationToken)
     {
-        return await GetFromReTrakWithPaging<DataContracts.Sync.History.ReTrakMovieWatchedHistory>(ReTrakUris.SyncWatchedMoviesHistory, retrakUser).ConfigureAwait(false)
+        return await GetFromReTrakWithPaging<DataContracts.Sync.History.ReTrakMovieWatchedHistory>(ReTrakUris.SyncWatchedMoviesHistory, retrakUser, cancellationToken).ConfigureAwait(false)
             ?? new List<DataContracts.Sync.History.ReTrakMovieWatchedHistory>();
     }
 
@@ -528,10 +602,11 @@ public class ReTrakApi
     /// Get watched episodes history.
     /// </summary>
     /// <param name="retrakUser">The <see cref="ReTrakUser"/>.</param>
+    /// <param name="cancellationToken">The <see cref="CancellationToken"/>.</param>
     /// <returns>Task{List{DataContracts.Sync.History.ReTrakEpisodeWatchedHistory}}.</returns>
-    public async Task<List<DataContracts.Sync.History.ReTrakEpisodeWatchedHistory>> SendGetWatchedEpisodesHistoryRequest(ReTrakUser retrakUser)
+    public async Task<List<DataContracts.Sync.History.ReTrakEpisodeWatchedHistory>> SendGetWatchedEpisodesHistoryRequest(ReTrakUser retrakUser, CancellationToken cancellationToken)
     {
-        return await GetFromReTrakWithPaging<DataContracts.Sync.History.ReTrakEpisodeWatchedHistory>(ReTrakUris.SyncWatchedEpisodesHistory, retrakUser).ConfigureAwait(false)
+        return await GetFromReTrakWithPaging<DataContracts.Sync.History.ReTrakEpisodeWatchedHistory>(ReTrakUris.SyncWatchedEpisodesHistory, retrakUser, cancellationToken).ConfigureAwait(false)
             ?? new List<DataContracts.Sync.History.ReTrakEpisodeWatchedHistory>();
     }
 
@@ -539,10 +614,11 @@ public class ReTrakApi
     /// Get all paused movies.
     /// </summary>
     /// <param name="retrakUser">The <see cref="ReTrakUser"/>.</param>
+    /// <param name="cancellationToken">The <see cref="CancellationToken"/>.</param>
     /// <returns>Task{List{DataContracts.Users.Playback.ReTrakMoviePaused}}.</returns>
-    public async Task<List<DataContracts.Users.Playback.ReTrakMoviePaused>> SendGetAllPausedMoviesRequest(ReTrakUser retrakUser)
+    public async Task<List<DataContracts.Users.Playback.ReTrakMoviePaused>> SendGetAllPausedMoviesRequest(ReTrakUser retrakUser, CancellationToken cancellationToken)
     {
-        return await GetFromReTrak<List<DataContracts.Users.Playback.ReTrakMoviePaused>>(ReTrakUris.PausedMovies, retrakUser).ConfigureAwait(false)
+        return await GetFromReTrak<List<DataContracts.Users.Playback.ReTrakMoviePaused>>(ReTrakUris.PausedMovies, retrakUser, cancellationToken).ConfigureAwait(false)
             ?? new List<DataContracts.Users.Playback.ReTrakMoviePaused>();
     }
 
@@ -550,10 +626,11 @@ public class ReTrakApi
     /// Get paused episodes.
     /// </summary>
     /// <param name="retrakUser">The <see cref="ReTrakUser"/>.</param>
+    /// <param name="cancellationToken">The <see cref="CancellationToken"/>.</param>
     /// <returns>Task{List{DataContracts.Users.Playback.ReTrakEpisodePaused}}.</returns>
-    public async Task<List<DataContracts.Users.Playback.ReTrakEpisodePaused>> SendGetPausedEpisodesRequest(ReTrakUser retrakUser)
+    public async Task<List<DataContracts.Users.Playback.ReTrakEpisodePaused>> SendGetPausedEpisodesRequest(ReTrakUser retrakUser, CancellationToken cancellationToken)
     {
-        return await GetFromReTrak<List<DataContracts.Users.Playback.ReTrakEpisodePaused>>(ReTrakUris.PausedEpisodes, retrakUser).ConfigureAwait(false)
+        return await GetFromReTrak<List<DataContracts.Users.Playback.ReTrakEpisodePaused>>(ReTrakUris.PausedEpisodes, retrakUser, cancellationToken).ConfigureAwait(false)
             ?? new List<DataContracts.Users.Playback.ReTrakEpisodePaused>();
     }
 
@@ -561,25 +638,22 @@ public class ReTrakApi
     /// Get collected movies.
     /// </summary>
     /// <param name="retrakUser">The <see cref="ReTrakUser"/>.</param>
+    /// <param name="cancellationToken">The <see cref="CancellationToken"/>.</param>
     /// <returns>Task{List{DataContracts.Users.Collection.ReTrakMovieCollected}}.</returns>
-    public async Task<List<DataContracts.Users.Collection.ReTrakMovieCollected>> SendGetAllCollectedMoviesRequest(ReTrakUser retrakUser)
+    public async Task<List<DataContracts.Users.Collection.ReTrakMovieCollected>> SendGetAllCollectedMoviesRequest(ReTrakUser retrakUser, CancellationToken cancellationToken)
     {
-        return await GetFromReTrak<List<DataContracts.Users.Collection.ReTrakMovieCollected>>(ReTrakUris.CollectedMovies, retrakUser).ConfigureAwait(false);
+        return await GetFromReTrak<List<DataContracts.Users.Collection.ReTrakMovieCollected>>(ReTrakUris.CollectedMovies, retrakUser, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Get collected shows.
     /// </summary>
     /// <param name="retrakUser">The <see cref="ReTrakUser"/>.</param>
+    /// <param name="cancellationToken">The <see cref="CancellationToken"/>.</param>
     /// <returns>Task{List{DataContracts.Users.Collection.ReTrakShowCollected}}.</returns>
-    public async Task<List<DataContracts.Users.Collection.ReTrakShowCollected>> SendGetCollectedShowsRequest(ReTrakUser retrakUser)
+    public async Task<List<DataContracts.Users.Collection.ReTrakShowCollected>> SendGetCollectedShowsRequest(ReTrakUser retrakUser, CancellationToken cancellationToken)
     {
-        return await GetFromReTrak<List<DataContracts.Users.Collection.ReTrakShowCollected>>(ReTrakUris.CollectedShows, retrakUser).ConfigureAwait(false);
-    }
-
-    private Task<T> GetFromReTrak<T>(string url, ReTrakUser retrakUser)
-    {
-        return GetFromReTrak<T>(url, retrakUser, CancellationToken.None);
+        return await GetFromReTrak<List<DataContracts.Users.Collection.ReTrakShowCollected>>(ReTrakUris.CollectedShows, retrakUser, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<T> GetFromReTrak<T>(string url, ReTrakUser retrakUser, CancellationToken cancellationToken)
@@ -595,12 +669,9 @@ public class ReTrakApi
 
         try
         {
-            var response = await RetryHttpRequest(async () => await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
-            if (response.StatusCode == HttpStatusCode.NotFound)
-            {
-                return default(T);
-            }
+            using var response = await RetryHttpRequest(() => httpClient.GetAsync(url, cancellationToken), cancellationToken).ConfigureAwait(false);
 
+            // A missing endpoint must not look like an empty list: the import would mark everything as unwatched
             response.EnsureSuccessStatusCode();
             return await response.Content.ReadFromJsonAsync<T>(_jsonOptions, cancellationToken).ConfigureAwait(false);
         }
@@ -608,11 +679,6 @@ public class ReTrakApi
         {
             _retrakResourcePool.Release();
         }
-    }
-
-    private Task<List<T>> GetFromReTrakWithPaging<T>(string url, ReTrakUser retrakUser)
-    {
-        return GetFromReTrakWithPaging<T>(url, retrakUser, CancellationToken.None);
     }
 
     private async Task<List<T>> GetFromReTrakWithPaging<T>(string url, ReTrakUser retrakUser, CancellationToken cancellationToken)
@@ -633,12 +699,7 @@ public class ReTrakApi
             while (true)
             {
                 var urlWithPage = url.Replace("{page}", page.ToString(CultureInfo.InvariantCulture), StringComparison.InvariantCulture);
-                var response = await RetryHttpRequest(async () => await httpClient.GetAsync(urlWithPage, cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
-                if (response.StatusCode == HttpStatusCode.NotFound)
-                {
-                    return result;
-                }
-
+                using var response = await RetryHttpRequest(() => httpClient.GetAsync(urlWithPage, cancellationToken), cancellationToken).ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
                 var tmpResult = await response.Content.ReadFromJsonAsync<List<T>>(_jsonOptions, cancellationToken).ConfigureAwait(false);
                 if (tmpResult != null && tmpResult.Count > 0)
@@ -696,7 +757,10 @@ public class ReTrakApi
 
         try
         {
-            var response = await RetryHttpRequest(async () => await httpClient.PostAsync(url, content, cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+            using var response = await RetryHttpRequest(
+                () => httpClient.PostAsync(url, content, cancellationToken),
+                cancellationToken,
+                retryTimeouts: url != ReTrakUris.ScrobbleStop).ConfigureAwait(false);
             if (response.StatusCode == HttpStatusCode.NotFound)
             {
                 return default(T);
@@ -716,40 +780,55 @@ public class ReTrakApi
         }
     }
 
-    private async Task<HttpResponseMessage> RetryHttpRequest(Func<Task<HttpResponseMessage>> function)
+    /// <summary>
+    /// Sends a request, retrying transient failures.
+    /// A request that timed out may still have been processed, so timeouts must not be retried when repeating it adds a play.
+    /// </summary>
+    private async Task<HttpResponseMessage> RetryHttpRequest(
+        Func<Task<HttpResponseMessage>> function,
+        CancellationToken cancellationToken,
+        bool retryTimeouts = true)
     {
-        HttpResponseMessage response = null;
-        for (int i = 0; i < 3; i++)
+        for (var attempt = 1; ; attempt++)
         {
+            HttpResponseMessage response;
             try
             {
                 response = await function().ConfigureAwait(false);
-                var statusCode = response.StatusCode;
-
-                if (statusCode.HasFlag(HttpStatusCode.TooManyRequests))
-                {
-                    var delay = response.Headers.RetryAfter?.Delta ?? _tooManyRequestDelay;
-                    _logger.LogDebug("Too many requests while communicating with ReTrak - waiting {Time}s", delay.TotalSeconds);
-                    await Task.Delay(delay).ConfigureAwait(false);
-                }
-                else if (statusCode.HasFlag(HttpStatusCode.BadGateway)
-                    || statusCode.HasFlag(HttpStatusCode.GatewayTimeout)
-                    || statusCode.HasFlag(HttpStatusCode.ServiceUnavailable))
-                {
-                    _logger.LogDebug("Connectivity error while communicating with ReTrak - waiting {Time}s", _gatewayDelay.TotalSeconds);
-                    await Task.Delay(_gatewayDelay).ConfigureAwait(false);
-                }
-                else
-                {
-                    break;
-                }
             }
-            catch (Exception)
+            catch (Exception ex) when (attempt < MaxAttempts
+                && !cancellationToken.IsCancellationRequested
+                && (retryTimeouts || ex is not OperationCanceledException))
             {
+                _logger.LogDebug(ex, "Request to ReTrak failed - retrying");
+                continue;
             }
-        }
 
-        return response;
+            TimeSpan delay;
+            switch (response.StatusCode)
+            {
+                case HttpStatusCode.TooManyRequests:
+                    delay = response.Headers.RetryAfter?.Delta ?? _tooManyRequestDelay;
+                    delay = delay > _maxRetryDelay ? _maxRetryDelay : delay;
+                    break;
+                case HttpStatusCode.BadGateway:
+                case HttpStatusCode.ServiceUnavailable:
+                case HttpStatusCode.GatewayTimeout when retryTimeouts:
+                    delay = _gatewayDelay;
+                    break;
+                default:
+                    return response;
+            }
+
+            if (attempt == MaxAttempts)
+            {
+                return response;
+            }
+
+            _logger.LogDebug("ReTrak responded with {StatusCode} - waiting {Time}s", response.StatusCode, delay.TotalSeconds);
+            response.Dispose();
+            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private static int GetPaginationPageCount(HttpResponseMessage response, int currentPage)
@@ -832,7 +911,7 @@ public class ReTrakApi
     private List<Episode> FindNotFoundEpisodes(IReadOnlyList<Episode> episodeChunk, ReTrakSyncResponse retrakSyncResponse)
     {
         var episodes = new List<Episode>();
-        foreach (ReTrakEpisode retrakEpisode in retrakSyncResponse.NotFound.Episodes.Where(episode => HasAnyProviderTvIds(episode.Ids)))
+        foreach (ReTrakEpisode retrakEpisode in retrakSyncResponse.NotFound.Episodes.Where(episode => episode.Ids is not null && HasAnyProviderTvIds(episode.Ids)))
         {
             var notFoundEpisode = episodeChunk.FirstOrDefault(episode =>
                 (episode.TryGetProviderId(MetadataProvider.Imdb, out var imdbId)

@@ -102,7 +102,7 @@ public class SyncFromReTrakTask : IScheduledTask
                 currentProgress = percentPerUser * numComplete;
                 progress.Report(currentProgress);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 _logger.LogError(ex, "Error syncing ReTrak data for user {UserName}", user.Username);
             }
@@ -134,14 +134,14 @@ public class SyncFromReTrakTask : IScheduledTask
              */
             if (!(retrakUser.SkipUnwatchedImportFromReTrak && retrakUser.SkipWatchedImportFromReTrak))
             {
-                retrakWatchedMovies.AddRange(await _retrakApi.SendGetAllWatchedMoviesRequest(retrakUser).ConfigureAwait(false));
-                retrakWatchedShows.AddRange(await _retrakApi.SendGetWatchedShowsRequest(retrakUser).ConfigureAwait(false));
+                retrakWatchedMovies.AddRange(await _retrakApi.SendGetAllWatchedMoviesRequest(retrakUser, cancellationToken).ConfigureAwait(false));
+                retrakWatchedShows.AddRange(await _retrakApi.SendGetWatchedShowsRequest(retrakUser, cancellationToken).ConfigureAwait(false));
             }
 
             if (!retrakUser.SkipPlaybackProgressImportFromReTrak)
             {
-                retrakPausedMovies.AddRange(await _retrakApi.SendGetAllPausedMoviesRequest(retrakUser).ConfigureAwait(false));
-                retrakPausedEpisodes.AddRange(await _retrakApi.SendGetPausedEpisodesRequest(retrakUser).ConfigureAwait(false));
+                retrakPausedMovies.AddRange(await _retrakApi.SendGetAllPausedMoviesRequest(retrakUser, cancellationToken).ConfigureAwait(false));
+                retrakPausedEpisodes.AddRange(await _retrakApi.SendGetPausedEpisodesRequest(retrakUser, cancellationToken).ConfigureAwait(false));
             }
         }
         catch (Exception ex)
@@ -176,7 +176,7 @@ public class SyncFromReTrakTask : IScheduledTask
         int offset = 0, previousCount;
 
         // Purely for progress reporting
-        var percentPerIteration = percentPerUser / (totalCount / (double)Limit);
+        var percentPerItem = percentPerUser / Math.Max(totalCount, 1);
 
         do
         {
@@ -189,9 +189,6 @@ public class SyncFromReTrakTask : IScheduledTask
             offset += Limit;
 
             mediaItems = mediaItems.Where(i => _retrakApi.CanSync(i, retrakUser)).ToList();
-
-            // Purely for progress reporting
-            var percentPerItem = percentPerIteration / mediaItems.Count;
 
             foreach (var movie in mediaItems.OfType<Movie>())
             {
@@ -208,7 +205,7 @@ public class SyncFromReTrakTask : IScheduledTask
                     if (!retrakUser.SkipWatchedImportFromReTrak)
                     {
                         DateTime? tLastPlayed = null;
-                        if (DateTime.TryParse(matchedWatchedMovie.LastWatchedAt, out var value))
+                        if (Extensions.TryParseUtc(matchedWatchedMovie.LastWatchedAt, out var value))
                         {
                             tLastPlayed = value;
                         }
@@ -221,7 +218,7 @@ public class SyncFromReTrakTask : IScheduledTask
                             if (tLastPlayed == null && userData.LastPlayedDate == null)
                             {
                                 _logger.LogDebug("Movie's local and remote last played date are missing, falling back to the current time for user {User} locally: {Name}", user.Username, movie.Name);
-                                userData.LastPlayedDate = DateTime.Now;
+                                userData.LastPlayedDate = DateTime.UtcNow;
                             }
 
                             if (tLastPlayed != null
@@ -273,7 +270,7 @@ public class SyncFromReTrakTask : IScheduledTask
 
                     var lastPlayed = userData.LastPlayedDate;
                     DateTime? paused = null;
-                    if (DateTime.TryParse(matchedPausedMovie.PausedAt, out var value))
+                    if (Extensions.TryParseUtc(matchedPausedMovie.PausedAt, out var value))
                     {
                         paused = value;
                     }
@@ -284,7 +281,7 @@ public class SyncFromReTrakTask : IScheduledTask
 
                         var runtimeTicks = movie.GetRunTimeTicksForPlayState();
                         var retrakPlaybackTicks = runtimeTicks != 0
-                            ? (long)matchedPausedMovie.Progress * runtimeTicks / 100L
+                            ? (long)(matchedPausedMovie.Progress * runtimeTicks / 100d)
                             : 0;
 
                         userData.PlaybackPositionTicks = retrakPlaybackTicks;
@@ -318,10 +315,10 @@ public class SyncFromReTrakTask : IScheduledTask
                 bool episodeWatched = false;
                 bool seasonTracked = false;
 
-                if (!retrakUser.SkipWatchedImportFromReTrak && matchedWatchedShow != null)
+                if (matchedWatchedShow != null)
                 {
                     DateTime? tLastReset = null;
-                    if (DateTime.TryParse(matchedWatchedShow.ResetAt, out var resetValue))
+                    if (Extensions.TryParseUtc(matchedWatchedShow.ResetAt, out var resetValue))
                     {
                         tLastReset = resetValue;
                     }
@@ -341,7 +338,7 @@ public class SyncFromReTrakTask : IScheduledTask
                         if (matchedWatchedEpisode != null)
                         {
                             DateTime? tLastPlayed = null;
-                            if (DateTime.TryParse(matchedWatchedEpisode.LastWatchedAt, out var lastWatchedValue))
+                            if (Extensions.TryParseUtc(matchedWatchedEpisode.LastWatchedAt, out var lastWatchedValue))
                             {
                                 tLastPlayed = lastWatchedValue;
                             }
@@ -354,13 +351,13 @@ public class SyncFromReTrakTask : IScheduledTask
 
                                 episodeWatched = true;
 
-                                if (!userData.Played)
+                                if (!retrakUser.SkipWatchedImportFromReTrak && !userData.Played)
                                 {
                                     _logger.LogDebug("Marking episode as watched for user {User} locally: {Data}", user.Username, GetVerboseEpisodeData(episode));
                                     if (tLastPlayed == null && userData.LastPlayedDate == null)
                                     {
                                         _logger.LogDebug("Episode's local and remote last played date are missing, falling back to the current time for user {User} locally: {Data}", user.Username, GetVerboseEpisodeData(episode));
-                                        userData.LastPlayedDate = DateTime.Now;
+                                        userData.LastPlayedDate = DateTime.UtcNow;
                                     }
 
                                     if (tLastPlayed != null
@@ -376,14 +373,14 @@ public class SyncFromReTrakTask : IScheduledTask
                                     changed = true;
                                 }
 
-                                if (tLastPlayed != null && (userData.LastPlayedDate == null || userData.LastPlayedDate < tLastPlayed))
+                                if (!retrakUser.SkipWatchedImportFromReTrak && tLastPlayed != null && (userData.LastPlayedDate == null || userData.LastPlayedDate < tLastPlayed))
                                 {
                                     _logger.LogDebug("Adjusting episode's last played date to match a more recent remote last played date (remote: {Remote} | local: {Local}) for user {User} locally: {Name}", tLastPlayed, userData.LastPlayedDate, user.Username, episode.Name);
                                     userData.LastPlayedDate = tLastPlayed;
                                     changed = true;
                                 }
 
-                                if (userData.PlayCount < matchedWatchedEpisode.Plays)
+                                if (!retrakUser.SkipWatchedImportFromReTrak && userData.PlayCount < matchedWatchedEpisode.Plays)
                                 {
                                     _logger.LogDebug("Adjusting episode's play count to match a higher remote value (remote: {Remote} | local: {Local}) for user {User} locally: {Data}", matchedWatchedEpisode.Plays, userData.PlayCount, user.Username, GetVerboseEpisodeData(episode));
                                     userData.PlayCount = matchedWatchedEpisode.Plays;
@@ -397,12 +394,12 @@ public class SyncFromReTrakTask : IScheduledTask
                         _logger.LogDebug("No season data found for user {User} for {Data}", user.Username, GetVerboseEpisodeData(episode));
                     }
                 }
-                else if (matchedWatchedShow == null)
+                else
                 {
                     _logger.LogDebug("No show data found for user {User} for {Data}", user.Username, GetVerboseEpisodeData(episode));
                 }
 
-                if (!retrakUser.SkipUnwatchedImportFromReTrak && seasonTracked && !episodeWatched)
+                if (!retrakUser.SkipUnwatchedImportFromReTrak && seasonTracked && !episodeWatched && episode.IndexNumber.HasValue)
                 {
                     _logger.LogDebug("Episode not in watched list of user {User}: {Data}", user.Username, GetVerboseEpisodeData(episode));
                     if (userData.Played)
@@ -419,7 +416,7 @@ public class SyncFromReTrakTask : IScheduledTask
 
                     var lastPlayed = userData.LastPlayedDate;
                     DateTime? paused = null;
-                    if (DateTime.TryParse(matchedPausedEpisode.PausedAt, out var value))
+                    if (Extensions.TryParseUtc(matchedPausedEpisode.PausedAt, out var value))
                     {
                         paused = value;
                     }
@@ -430,7 +427,7 @@ public class SyncFromReTrakTask : IScheduledTask
 
                         var runtimeTicks = episode.GetRunTimeTicksForPlayState();
                         var retrakPlaybackTicks = runtimeTicks != 0
-                            ? (long)matchedPausedEpisode.Progress * runtimeTicks / 100L
+                            ? (long)(matchedPausedEpisode.Progress * runtimeTicks / 100d)
                             : 0;
 
                         userData.PlaybackPositionTicks = retrakPlaybackTicks;

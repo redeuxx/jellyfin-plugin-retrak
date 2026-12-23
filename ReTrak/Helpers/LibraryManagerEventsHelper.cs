@@ -6,7 +6,6 @@ using System.Threading.Tasks;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
-using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging;
 using ReTrak.Api;
 using ReTrak.Model;
@@ -43,6 +42,29 @@ internal sealed class LibraryManagerEventsHelper : IDisposable
         ArgumentNullException.ThrowIfNull(item);
         lock (_queuedEvents)
         {
+            var users = Plugin.Instance.PluginConfiguration.GetAllReTrakUsers();
+
+            if (users == null || users.Count == 0)
+            {
+                return;
+            }
+
+            // Check if item can be synced for all users.
+            foreach (var user in users.Where(user => _retrakApi.CanSync(item, user)))
+            {
+                // Add to queue.
+                // Sync will be processed when the next timer elapsed event fires.
+                if (user.SynchronizeCollections && (!user.DontRemoveItemFromReTrak || eventType != EventType.Remove))
+                {
+                    _queuedEvents.Add(new LibraryEvent { Item = item, ReTrakUser = user, EventType = eventType });
+                }
+            }
+
+            if (_queuedEvents.Count == 0)
+            {
+                return;
+            }
+
             if (_queueTimer == null)
             {
                 _queueTimer = new Timer(
@@ -54,25 +76,6 @@ internal sealed class LibraryManagerEventsHelper : IDisposable
             else
             {
                 _queueTimer.Change(TimeSpan.FromMilliseconds(10000), Timeout.InfiniteTimeSpan);
-            }
-
-            var users = Plugin.Instance.PluginConfiguration.GetAllReTrakUsers();
-
-            if (users == null || users.Count == 0)
-            {
-                return;
-            }
-
-            // Check if item can be synced for all users.
-
-            foreach (var user in users.Where(user => _retrakApi.CanSync(item, user)))
-            {
-                // Add to queue.
-                // Sync will be processed when the next timer elapsed event fires.
-                if (user.SynchronizeCollections && (!user.DontRemoveItemFromReTrak || eventType != EventType.Remove))
-                {
-                    _queuedEvents.Add(new LibraryEvent { Item = item, ReTrakUser = user, EventType = eventType });
-                }
             }
         }
     }
@@ -104,7 +107,7 @@ internal sealed class LibraryManagerEventsHelper : IDisposable
         {
             if (_queuedEvents.Count == 0)
             {
-                _logger.LogInformation("No events... stopping queue timer");
+                _logger.LogDebug("No events... stopping queue timer");
                 return;
             }
 
@@ -191,19 +194,14 @@ internal sealed class LibraryManagerEventsHelper : IDisposable
     {
         if (events.Count == 0)
         {
-            _logger.LogInformation("No shows with event type {EventType} to process", eventType);
+            _logger.LogDebug("No shows with event type {EventType} to process", eventType);
             return;
         }
 
         _logger.LogInformation("Processing {Count} shows with event type {EventType}", events.Count, eventType);
 
         var shows = events.Select(lev => (Series)lev.Item)
-            .Where(lev => !string.IsNullOrEmpty(lev.Name)
-                          && (!string.IsNullOrEmpty(lev.GetProviderId(MetadataProvider.Tmdb))
-                              || !string.IsNullOrEmpty(lev.GetProviderId(MetadataProvider.Tvdb))
-                              || !string.IsNullOrEmpty(lev.GetProviderId(MetadataProvider.Imdb))
-                              || !string.IsNullOrEmpty(lev.GetProviderId(MetadataProvider.TvRage)))
-                          && !retrakUser.LocationsExcluded.Any(directory => lev.Path.Contains(directory, StringComparison.OrdinalIgnoreCase)))
+            .Where(lev => !string.IsNullOrEmpty(lev.Name))
             .ToHashSet();
 
         try
@@ -231,18 +229,20 @@ internal sealed class LibraryManagerEventsHelper : IDisposable
     {
         if (events.Count == 0)
         {
-            _logger.LogInformation("No movies with event type {EventType} to process", eventType);
+            _logger.LogDebug("No movies with event type {EventType} to process", eventType);
             return;
         }
 
         _logger.LogInformation("Processing {Count} movies with event type {EventType}", events.Count, eventType);
 
         var movies = events.Select(e => (Movie)e.Item)
-            .Where(movie => !string.IsNullOrEmpty(movie.Name)
-                          && (!string.IsNullOrEmpty(movie.GetProviderId(MetadataProvider.Tmdb))
-                              || !string.IsNullOrEmpty(movie.GetProviderId(MetadataProvider.Imdb)))
-                          && !retrakUser.LocationsExcluded.Any(directory => movie.Path is not null && movie.Path.Contains(directory, StringComparison.OrdinalIgnoreCase)))
+            .Where(movie => !string.IsNullOrEmpty(movie.Name))
             .ToHashSet();
+
+        if (movies.Count == 0)
+        {
+            return;
+        }
 
         try
         {
@@ -267,18 +267,15 @@ internal sealed class LibraryManagerEventsHelper : IDisposable
         {
             if (events.Count == 0)
             {
-                _logger.LogInformation("No episodes with event type {EventType} to process", eventType);
+                _logger.LogDebug("No episodes with event type {EventType} to process", eventType);
                 return;
             }
 
             _logger.LogInformation("Processing {Count} episodes with event type {EventType}", events.Count, eventType);
 
             var episodes = events.Select(lev => (Episode)lev.Item)
-                .Where(lev => lev.Series != null
-                            && !string.IsNullOrEmpty(lev.Series.Name)
-                            && (!string.IsNullOrEmpty(lev.Series.GetProviderId(MetadataProvider.Tmdb))
-                                || !string.IsNullOrEmpty(lev.GetProviderId(MetadataProvider.Tvdb)))
-                            && !retrakUser.LocationsExcluded.Any(directory => lev.Path.Contains(directory, StringComparison.OrdinalIgnoreCase)))
+                .Where(lev => lev.Series != null && !string.IsNullOrEmpty(lev.Series.Name))
+                .Distinct()
                 .OrderBy(i => i.Series.Id)
                 .ToList();
 
