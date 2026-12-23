@@ -8,5 +8,7 @@ internal sealed class PlaybackState
 
     public long PlaybackPositionTicks { get; set; } = 0L;
 
+    public Guid? StoppedItemId { get; set; }
+
     public DateTime PlaybackTime { get; set; } = DateTime.UtcNow;
 }

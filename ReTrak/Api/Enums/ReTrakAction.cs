@@ -28,6 +28,11 @@ public enum ReTrakAction
     start,
 
     /// <summary>
+    /// Stop.
+    /// </summary>
+    stop,
+
+    /// <summary>
     /// Watch action.
     /// </summary>
     watch
