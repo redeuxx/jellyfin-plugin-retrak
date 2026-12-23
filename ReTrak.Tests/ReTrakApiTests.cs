@@ -58,6 +58,20 @@ public class ReTrakApiTests
     }
 
     [Fact]
+    public async Task ServerErrorIsRetriedOnlyWhenReading()
+    {
+        ReTrakApi.ServerErrorDelay = TimeSpan.Zero;
+        var handler = new FakeHandler((_, _) => new HttpResponseMessage(HttpStatusCode.InternalServerError));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => handler.CreateApi().SendGetWatchedShowsRequest(_user, CancellationToken.None));
+        Assert.Equal(3, handler.Requests.Count);
+
+        handler.Requests.Clear();
+        await Assert.ThrowsAsync<HttpRequestException>(() => handler.CreateApi().SendMovieStatusUpdateAsync(NewMovie(1), MediaStatus.Paused, _user, 10f));
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
     public async Task UnknownMovieDoesNotBlockTheRestOfTheBatch()
     {
         var synced = new List<int>();

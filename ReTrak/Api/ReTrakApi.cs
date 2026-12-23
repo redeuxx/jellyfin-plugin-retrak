@@ -43,7 +43,6 @@ public class ReTrakApi
     private static readonly SemaphoreSlim _retrakResourcePool = new SemaphoreSlim(1, 1);
     private static readonly TimeSpan _tooManyRequestDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan _maxRetryDelay = TimeSpan.FromSeconds(60);
-    private static readonly TimeSpan _gatewayDelay = TimeSpan.FromSeconds(30);
 
     private readonly ILogger<ReTrakApi> _logger;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -69,6 +68,11 @@ public class ReTrakApi
         _userManager = userManager;
         _logger = logger;
     }
+
+    /// <summary>
+    /// Gets or sets the wait before retrying after a server failure.
+    /// </summary>
+    internal static TimeSpan ServerErrorDelay { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Checks whether it's possible/allowed to sync a <see cref="BaseItem"/> for a <see cref="ReTrakUser"/>.
@@ -669,7 +673,7 @@ public class ReTrakApi
 
         try
         {
-            using var response = await RetryHttpRequest(() => httpClient.GetAsync(url, cancellationToken), cancellationToken).ConfigureAwait(false);
+            using var response = await RetryHttpRequest(() => httpClient.GetAsync(url, cancellationToken), cancellationToken, retryServerError: true).ConfigureAwait(false);
 
             // A missing endpoint must not look like an empty list: the import would mark everything as unwatched
             response.EnsureSuccessStatusCode();
@@ -699,7 +703,7 @@ public class ReTrakApi
             while (true)
             {
                 var urlWithPage = url.Replace("{page}", page.ToString(CultureInfo.InvariantCulture), StringComparison.InvariantCulture);
-                using var response = await RetryHttpRequest(() => httpClient.GetAsync(urlWithPage, cancellationToken), cancellationToken).ConfigureAwait(false);
+                using var response = await RetryHttpRequest(() => httpClient.GetAsync(urlWithPage, cancellationToken), cancellationToken, retryServerError: true).ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
                 var tmpResult = await response.Content.ReadFromJsonAsync<List<T>>(_jsonOptions, cancellationToken).ConfigureAwait(false);
                 if (tmpResult != null && tmpResult.Count > 0)
@@ -783,11 +787,13 @@ public class ReTrakApi
     /// <summary>
     /// Sends a request, retrying transient failures.
     /// A request that timed out may still have been processed, so timeouts must not be retried when repeating it adds a play.
+    /// The same goes for a plain server error, which is only retried when reading.
     /// </summary>
     private async Task<HttpResponseMessage> RetryHttpRequest(
         Func<Task<HttpResponseMessage>> function,
         CancellationToken cancellationToken,
-        bool retryTimeouts = true)
+        bool retryTimeouts = true,
+        bool retryServerError = false)
     {
         for (var attempt = 1; ; attempt++)
         {
@@ -814,7 +820,8 @@ public class ReTrakApi
                 case HttpStatusCode.BadGateway:
                 case HttpStatusCode.ServiceUnavailable:
                 case HttpStatusCode.GatewayTimeout when retryTimeouts:
-                    delay = _gatewayDelay;
+                case HttpStatusCode.InternalServerError when retryServerError:
+                    delay = ServerErrorDelay;
                     break;
                 default:
                     return response;
