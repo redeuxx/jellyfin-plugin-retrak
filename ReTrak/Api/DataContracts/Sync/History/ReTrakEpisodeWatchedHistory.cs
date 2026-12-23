@@ -9,6 +9,12 @@ namespace ReTrak.Api.DataContracts.Sync.History;
 public class ReTrakEpisodeWatchedHistory
 {
     /// <summary>
+    /// Gets or sets the history entry id.
+    /// </summary>
+    [JsonPropertyName("id")]
+    public long Id { get; set; }
+
+    /// <summary>
     /// Gets or sets the watched date.
     /// </summary>
     [JsonPropertyName("watched_at")]

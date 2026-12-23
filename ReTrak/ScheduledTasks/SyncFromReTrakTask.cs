@@ -17,9 +17,12 @@ using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.Logging;
 using ReTrak.Api;
+using ReTrak.Api.DataContracts.BaseModel;
+using ReTrak.Api.DataContracts.Sync.History;
 using ReTrak.Api.DataContracts.Users.Playback;
 using ReTrak.Api.DataContracts.Users.Watched;
 using ReTrak.Helpers;
+using ReTrak.Model;
 using Episode = MediaBrowser.Controller.Entities.TV.Episode;
 
 namespace ReTrak.ScheduledTasks;
@@ -130,7 +133,8 @@ public class SyncFromReTrakTask : IScheduledTask
         {
             /*
              * ReTrak exposes watched movies and per-episode play state nested under watched shows.
-             * Episode import uses that nested data (same as the Emby plugin), not paginated history.
+             * Episode import uses that nested data. The paginated history is only fetched
+             * when an episode can't be found by its number, as it also has the provider ids.
              */
             if (!(retrakUser.SkipUnwatchedImportFromReTrak && retrakUser.SkipWatchedImportFromReTrak))
             {
@@ -171,6 +175,9 @@ public class SyncFromReTrakTask : IScheduledTask
         };
 
         var totalCount = _libraryManager.GetCount(baseQuery);
+
+        Dictionary<string, (ReTrakEpisodeId Ids, ReTrakEpisodeWatched Watched)> watchedByProviderId = null;
+        var watchedHistoryComplete = false;
 
         const int Limit = 100;
         int offset = 0, previousCount;
@@ -314,6 +321,7 @@ public class SyncFromReTrakTask : IScheduledTask
                 bool changed = false;
                 bool episodeWatched = false;
                 bool seasonTracked = false;
+                bool watchedStateUnknown = false;
 
                 if (matchedWatchedShow != null)
                 {
@@ -326,72 +334,81 @@ public class SyncFromReTrakTask : IScheduledTask
                     var matchedSeason = matchedWatchedShow.Seasons?
                         .FirstOrDefault(season => season.Number == episode.GetSeasonNumber());
 
-                    if (matchedSeason != null)
-                    {
-                        seasonTracked = true;
-                        var matchedWatchedEpisode = matchedSeason.Episodes?
-                            .FirstOrDefault(
-                                watchedEpisode => episode.IndexNumber.HasValue
-                                    && episode.ContainsEpisodeNumber(watchedEpisode.Number)
-                                    && watchedEpisode.Plays > 0);
+                    seasonTracked = matchedSeason != null;
+                    var matchedWatchedEpisode = matchedSeason?.Episodes?
+                        .FirstOrDefault(
+                            watchedEpisode => episode.IndexNumber.HasValue
+                                && episode.ContainsEpisodeNumber(watchedEpisode.Number)
+                                && watchedEpisode.Plays > 0);
 
-                        if (matchedWatchedEpisode != null)
+                    // The local numbering can differ from ReTrak's (e.g. absolute numbering), so try the provider ids too
+                    if (matchedWatchedEpisode == null && _retrakApi.HasAnyProviderTvIds(episode))
+                    {
+                        if (watchedByProviderId == null)
                         {
-                            DateTime? tLastPlayed = null;
-                            if (Extensions.TryParseUtc(matchedWatchedEpisode.LastWatchedAt, out var lastWatchedValue))
+                            var history = await FetchEpisodeHistory(retrakUser, user, cancellationToken).ConfigureAwait(false);
+                            watchedByProviderId = Extensions.IndexByProviderId(history);
+
+                            // Entries can go missing between pages when the history changes while it is fetched
+                            watchedHistoryComplete = history.Count >= retrakWatchedShows.Sum(show => show.Plays);
+                        }
+
+                        matchedWatchedEpisode = Extensions.FindMatch(episode, watchedByProviderId);
+                        watchedStateUnknown = matchedWatchedEpisode == null && !watchedHistoryComplete;
+                    }
+
+                    if (matchedWatchedEpisode != null)
+                    {
+                        DateTime? tLastPlayed = null;
+                        if (Extensions.TryParseUtc(matchedWatchedEpisode.LastWatchedAt, out var lastWatchedValue))
+                        {
+                            tLastPlayed = lastWatchedValue;
+                        }
+
+                        if (tLastReset == null
+                            || tLastPlayed == null
+                            || tLastPlayed >= tLastReset)
+                        {
+                            _logger.LogDebug("Episode is in watched list of user {User}: {Data}", user.Username, GetVerboseEpisodeData(episode));
+
+                            episodeWatched = true;
+
+                            if (!retrakUser.SkipWatchedImportFromReTrak && !userData.Played)
                             {
-                                tLastPlayed = lastWatchedValue;
+                                _logger.LogDebug("Marking episode as watched for user {User} locally: {Data}", user.Username, GetVerboseEpisodeData(episode));
+                                if (tLastPlayed == null && userData.LastPlayedDate == null)
+                                {
+                                    _logger.LogDebug("Episode's local and remote last played date are missing, falling back to the current time for user {User} locally: {Data}", user.Username, GetVerboseEpisodeData(episode));
+                                    userData.LastPlayedDate = DateTime.UtcNow;
+                                }
+
+                                if (tLastPlayed != null
+                                    && userData.LastPlayedDate != null
+                                    && (tLastPlayed.Value - userData.LastPlayedDate.Value).Duration() > TimeSpan.FromMinutes(10)
+                                    && userData.LastPlayedDate < tLastPlayed)
+                                {
+                                    _logger.LogDebug("Setting episode's last played date to remote which is more than 10 minutes more recent than local (remote: {Remote} | local: {Local}) for user {User} locally: {Data}", tLastPlayed, userData.LastPlayedDate, user.Username, GetVerboseEpisodeData(episode));
+                                    userData.LastPlayedDate = tLastPlayed;
+                                }
+
+                                userData.Played = true;
+                                changed = true;
                             }
 
-                            if (tLastReset == null
-                                || tLastPlayed == null
-                                || tLastPlayed >= tLastReset)
+                            if (!retrakUser.SkipWatchedImportFromReTrak && tLastPlayed != null && (userData.LastPlayedDate == null || userData.LastPlayedDate < tLastPlayed))
                             {
-                                _logger.LogDebug("Episode is in watched list of user {User}: {Data}", user.Username, GetVerboseEpisodeData(episode));
+                                _logger.LogDebug("Adjusting episode's last played date to match a more recent remote last played date (remote: {Remote} | local: {Local}) for user {User} locally: {Name}", tLastPlayed, userData.LastPlayedDate, user.Username, episode.Name);
+                                userData.LastPlayedDate = tLastPlayed;
+                                changed = true;
+                            }
 
-                                episodeWatched = true;
-
-                                if (!retrakUser.SkipWatchedImportFromReTrak && !userData.Played)
-                                {
-                                    _logger.LogDebug("Marking episode as watched for user {User} locally: {Data}", user.Username, GetVerboseEpisodeData(episode));
-                                    if (tLastPlayed == null && userData.LastPlayedDate == null)
-                                    {
-                                        _logger.LogDebug("Episode's local and remote last played date are missing, falling back to the current time for user {User} locally: {Data}", user.Username, GetVerboseEpisodeData(episode));
-                                        userData.LastPlayedDate = DateTime.UtcNow;
-                                    }
-
-                                    if (tLastPlayed != null
-                                        && userData.LastPlayedDate != null
-                                        && (tLastPlayed.Value - userData.LastPlayedDate.Value).Duration() > TimeSpan.FromMinutes(10)
-                                        && userData.LastPlayedDate < tLastPlayed)
-                                    {
-                                        _logger.LogDebug("Setting episode's last played date to remote which is more than 10 minutes more recent than local (remote: {Remote} | local: {Local}) for user {User} locally: {Data}", tLastPlayed, userData.LastPlayedDate, user.Username, GetVerboseEpisodeData(episode));
-                                        userData.LastPlayedDate = tLastPlayed;
-                                    }
-
-                                    userData.Played = true;
-                                    changed = true;
-                                }
-
-                                if (!retrakUser.SkipWatchedImportFromReTrak && tLastPlayed != null && (userData.LastPlayedDate == null || userData.LastPlayedDate < tLastPlayed))
-                                {
-                                    _logger.LogDebug("Adjusting episode's last played date to match a more recent remote last played date (remote: {Remote} | local: {Local}) for user {User} locally: {Name}", tLastPlayed, userData.LastPlayedDate, user.Username, episode.Name);
-                                    userData.LastPlayedDate = tLastPlayed;
-                                    changed = true;
-                                }
-
-                                if (!retrakUser.SkipWatchedImportFromReTrak && userData.PlayCount < matchedWatchedEpisode.Plays)
-                                {
-                                    _logger.LogDebug("Adjusting episode's play count to match a higher remote value (remote: {Remote} | local: {Local}) for user {User} locally: {Data}", matchedWatchedEpisode.Plays, userData.PlayCount, user.Username, GetVerboseEpisodeData(episode));
-                                    userData.PlayCount = matchedWatchedEpisode.Plays;
-                                    changed = true;
-                                }
+                            if (!retrakUser.SkipWatchedImportFromReTrak && userData.PlayCount < matchedWatchedEpisode.Plays)
+                            {
+                                _logger.LogDebug("Adjusting episode's play count to match a higher remote value (remote: {Remote} | local: {Local}) for user {User} locally: {Data}", matchedWatchedEpisode.Plays, userData.PlayCount, user.Username, GetVerboseEpisodeData(episode));
+                                userData.PlayCount = matchedWatchedEpisode.Plays;
+                                changed = true;
                             }
                         }
-                    }
-                    else
-                    {
-                        _logger.LogDebug("No season data found for user {User} for {Data}", user.Username, GetVerboseEpisodeData(episode));
                     }
                 }
                 else
@@ -399,7 +416,7 @@ public class SyncFromReTrakTask : IScheduledTask
                     _logger.LogDebug("No show data found for user {User} for {Data}", user.Username, GetVerboseEpisodeData(episode));
                 }
 
-                if (!retrakUser.SkipUnwatchedImportFromReTrak && seasonTracked && !episodeWatched && episode.IndexNumber.HasValue)
+                if (!retrakUser.SkipUnwatchedImportFromReTrak && seasonTracked && !episodeWatched && !watchedStateUnknown && episode.IndexNumber.HasValue)
                 {
                     _logger.LogDebug("Episode not in watched list of user {User}: {Data}", user.Username, GetVerboseEpisodeData(episode));
                     if (userData.Played)
@@ -452,6 +469,25 @@ public class SyncFromReTrakTask : IScheduledTask
             }
         }
         while (previousCount != 0);
+    }
+
+    /// <summary>
+    /// Fetches the episode watch history without duplicate entries.
+    /// </summary>
+    /// <returns>The history, empty if it is unavailable.</returns>
+    private async Task<IReadOnlyList<ReTrakEpisodeWatchedHistory>> FetchEpisodeHistory(ReTrakUser retrakUser, User user, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var history = await _retrakApi.SendGetWatchedEpisodesHistoryRequest(retrakUser, cancellationToken).ConfigureAwait(false);
+            _logger.LogInformation("ReTrak episode history entries for user {User}: {Count}", user.Username, history.Count);
+            return history.DistinctBy(entry => entry.Id).ToList();
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Failed to fetch the episode history of user {User} - episodes not found by number keep their local watched state", user.Username);
+            return Array.Empty<ReTrakEpisodeWatchedHistory>();
+        }
     }
 
     private static string GetVerboseEpisodeData(Episode episode)

@@ -72,6 +72,45 @@ public class ReTrakApiTests
     }
 
     [Fact]
+    public async Task EpisodeWithDifferentNumberingIsFoundByProviderId()
+    {
+        var handler = new FakeHandler((_, _) => Json("""
+            [
+              {"watched_at":"2026-01-01T00:00:00.000Z","episode":{"season":3,"number":17,"ids":{"tmdb":5,"tvdb":"6"}}},
+              {"watched_at":"2026-03-01T00:00:00.000Z","episode":{"season":3,"number":17,"ids":{"tmdb":5,"tvdb":"6"}}},
+              {"watched_at":"2026-02-01T00:00:00.000Z","episode":{"season":3,"number":18,"ids":{"tmdb":6}}},
+              {"watched_at":"2026-02-01T00:00:00.000Z","episode":{"season":3,"number":19,"ids":{}}}
+            ]
+            """));
+        var index = Extensions.IndexByProviderId(await handler.CreateApi().SendGetWatchedEpisodesHistoryRequest(_user, CancellationToken.None));
+        var episode = new Episode { ParentIndexNumber = 1, IndexNumber = 67 };
+
+        Assert.Null(Extensions.FindMatch(episode, index));
+        episode.SetProviderId(MetadataProvider.Tvdb, "6");
+        var match = Extensions.FindMatch(episode, index);
+
+        Assert.Equal(2, match.Plays);
+        Assert.Equal("2026-03-01T00:00:00.000Z", match.LastWatchedAt);
+        episode.SetProviderId(MetadataProvider.Tvdb, "5");
+        Assert.Null(Extensions.FindMatch(episode, index));
+    }
+
+    [Fact]
+    public void SharedImdbIdDoesNotMatchTheOtherPartOfASplitEpisode()
+    {
+        var index = Extensions.IndexByProviderId(
+        [
+            new() { Episode = new() { Number = 1, Ids = new() { Tvdb = 1, Imdb = "tt1" } } }
+        ]);
+        var episode = new Episode();
+        episode.SetProviderId(MetadataProvider.Imdb, "tt1");
+        Assert.NotNull(Extensions.FindMatch(episode, index));
+
+        episode.SetProviderId(MetadataProvider.Tvdb, "2");
+        Assert.Null(Extensions.FindMatch(episode, index));
+    }
+
+    [Fact]
     public async Task UnknownMovieDoesNotBlockTheRestOfTheBatch()
     {
         var synced = new List<int>();

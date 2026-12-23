@@ -899,7 +899,7 @@ public class ReTrakApi
                    && sre.Ids.Tvrage == series.GetProviderId(MetadataProvider.TvRage).ConvertToInt());
     }
 
-    private bool HasAnyProviderTvIds(BaseItem item)
+    internal bool HasAnyProviderTvIds(BaseItem item)
     {
         return item.HasProviderId(MetadataProvider.Imdb)
                || item.HasProviderId(MetadataProvider.Tmdb)

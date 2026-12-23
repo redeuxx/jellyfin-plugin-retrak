@@ -459,6 +459,95 @@ public static class Extensions
     }
 
     /// <summary>
+    /// Sums up an episode watch history per episode, keyed by every provider id of the episode.
+    /// </summary>
+    /// <param name="history">The watch history, without duplicate entries.</param>
+    /// <returns>The watched episodes by provider id key.</returns>
+    internal static Dictionary<string, (ReTrakEpisodeId Ids, ReTrakEpisodeWatched Watched)> IndexByProviderId(IEnumerable<ReTrakEpisodeWatchedHistory> history)
+    {
+        var index = new Dictionary<string, (ReTrakEpisodeId Ids, ReTrakEpisodeWatched Watched)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in history)
+        {
+            var ids = entry.Episode?.Ids;
+            if (ids == null)
+            {
+                continue;
+            }
+
+            var watched = FindInIndex(ids, index) ?? new ReTrakEpisodeWatched { Number = entry.Episode.Number };
+            watched.Plays++;
+            if (TryParseUtc(entry.WatchedAt, out var watchedAt)
+                && (!TryParseUtc(watched.LastWatchedAt, out var lastWatchedAt) || watchedAt > lastWatchedAt))
+            {
+                watched.LastWatchedAt = entry.WatchedAt;
+            }
+
+            foreach (var key in GetProviderIdKeys(ids))
+            {
+                index[key] = (ids, watched);
+            }
+        }
+
+        return index;
+    }
+
+    /// <summary>
+    /// Gets a watched match for an episode by its provider ids.
+    /// </summary>
+    /// <param name="item">The <see cref="Episode"/>.</param>
+    /// <param name="index">The index from <see cref="IndexByProviderId"/>.</param>
+    /// <returns>ReTrakEpisodeWatched.</returns>
+    internal static ReTrakEpisodeWatched FindMatch(Episode item, Dictionary<string, (ReTrakEpisodeId Ids, ReTrakEpisodeWatched Watched)> index)
+        => FindInIndex(
+            new ReTrakEpisodeId
+            {
+                Tvdb = item.GetProviderId(MetadataProvider.Tvdb).ConvertToInt(),
+                Tmdb = item.GetProviderId(MetadataProvider.Tmdb).ConvertToInt(),
+                Imdb = item.GetProviderId(MetadataProvider.Imdb),
+                Tvrage = item.GetProviderId(MetadataProvider.TvRage).ConvertToInt()
+            },
+            index);
+
+    private static ReTrakEpisodeWatched FindInIndex(ReTrakEpisodeId ids, Dictionary<string, (ReTrakEpisodeId Ids, ReTrakEpisodeWatched Watched)> index)
+    {
+        foreach (var key in GetProviderIdKeys(ids))
+        {
+            // The parts of a split episode can share an id, so a differing TVDB or TMDB id rules out the match
+            if (index.TryGetValue(key, out var entry)
+                && (ids.Tvdb ?? entry.Ids.Tvdb) == (entry.Ids.Tvdb ?? ids.Tvdb)
+                && (ids.Tmdb ?? entry.Ids.Tmdb) == (entry.Ids.Tmdb ?? ids.Tmdb))
+            {
+                return entry.Watched;
+            }
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<string> GetProviderIdKeys(ReTrakEpisodeId ids)
+    {
+        if (ids.Tvdb.HasValue)
+        {
+            yield return "tvdb:" + ids.Tvdb.Value.ToString(CultureInfo.InvariantCulture);
+        }
+
+        if (ids.Tmdb.HasValue)
+        {
+            yield return "tmdb:" + ids.Tmdb.Value.ToString(CultureInfo.InvariantCulture);
+        }
+
+        if (!string.IsNullOrEmpty(ids.Imdb))
+        {
+            yield return "imdb:" + ids.Imdb;
+        }
+
+        if (ids.Tvrage.HasValue)
+        {
+            yield return "tvrage:" + ids.Tvrage.Value.ToString(CultureInfo.InvariantCulture);
+        }
+    }
+
+    /// <summary>
     /// Checks if a <see cref="BaseItem"/> matches a <see cref="ReTrakMovie"/>.
     /// </summary>
     /// <param name="item">The <see cref="BaseItem"/>.</param>
