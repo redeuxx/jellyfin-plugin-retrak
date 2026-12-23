@@ -9,8 +9,8 @@
     creates a GitHub release.
 
 .PARAMETER Version
-    Plugin version, e.g. 1.0.2 or 1.0.2.0. Git tags use the first three parts
-    (v1.0.2). Assembly and catalog versions use four parts (1.0.2.0).
+    Plugin version, e.g. 1.0.2 or 1.0.2.0. Git tags leave out a fourth
+    part of zero (v1.0.2, but v1.0.2.1). Assembly and catalog versions use four parts (1.0.2.0).
 
 .PARAMETER Changelog
     Short changelog line stored in build.yaml and the plugin catalog manifest.
@@ -95,7 +95,7 @@ function Normalize-Version {
 
     [pscustomobject]@{
         Full      = ($parts -join '.')
-        Tag       = "v$($parts[0]).$($parts[1]).$($parts[2])"
+        Tag       = "v$(if ([int]$parts[3] -eq 0) { $parts[0..2] -join '.' } else { $parts -join '.' })"
         ZipBase   = "retrak_$($parts -join '.')"
         Short     = "$($parts[0]).$($parts[1]).$($parts[2])"
     }
