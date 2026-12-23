@@ -331,15 +331,19 @@ if (-not (Test-Path $zipPath)) {
     throw "Expected plugin zip was not created: $zipPath"
 }
 
-if (-not (Test-Path $dllPath)) {
-    $builtDll = Join-Path $repoRoot "ReTrak\bin\Release\net9.0\$dllName"
-    if (Test-Path $builtDll) {
-        Copy-Item -Path $builtDll -Destination $dllPath -Force
+# Take the DLL from the package, so an old build in dist can never be released.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+try {
+    $dllEntry = $zip.GetEntry($dllName)
+    if (-not $dllEntry) {
+        throw "Plugin package does not contain $dllName"
     }
-}
 
-if (-not (Test-Path $dllPath)) {
-    throw "Expected plugin DLL was not created: $dllPath"
+    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($dllEntry, $dllPath, $true)
+}
+finally {
+    $zip.Dispose()
 }
 
 Write-Step 'Updating plugin catalog manifest'
