@@ -108,6 +108,12 @@ Build the DLL locally without changing version metadata or touching git:
 .\build.ps1
 ```
 
+### Run the tests
+
+```powershell
+dotnet run --project ReTrak.Tests
+```
+
 ### Test a release build locally
 
 Build the plugin, create the JPRM catalog zip, and update `manifest-release/manifest.json` without pushing to GitHub:
