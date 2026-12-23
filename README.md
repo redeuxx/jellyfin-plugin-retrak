@@ -74,7 +74,7 @@ dotnet publish ReTrak/ReTrak.csproj --configuration Release --output dist
 
 ### Admin setup (all users)
 
-Like the official Trakt plugin, ReTrak is configured from the Jellyfin dashboard for each server user:
+ReTrak is configured from the Jellyfin dashboard for each server user:
 
 1. Open **Dashboard > Plugins > ReTrak**.
 2. Set the **ReTrak URL** (defaults to `https://retrak.tv`).
@@ -83,7 +83,7 @@ Like the official Trakt plugin, ReTrak is configured from the Jellyfin dashboard
 5. Adjust import, sync, collection, and folder exclusion options, then click **Save**.
 6. Repeat for each Jellyfin user who should sync with ReTrak.
 
-Regular Jellyfin users cannot access the plugin settings page. An administrator configures keys and sync options on their behalf, the same way Trakt handles per-user authorization from the dashboard.
+Regular Jellyfin users cannot access the plugin settings page. An administrator configures keys and sync options on their behalf.
 
 ## Scheduled tasks
 
